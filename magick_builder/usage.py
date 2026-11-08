@@ -76,6 +76,7 @@ BUILD_OPTIONS = (
     ("-d, --debug", "Stream all command output to the terminal; the build log is still written"),
 )
 GENERAL_OPTIONS = (
+    ("-C, --clear-screen", "Clear the terminal screen before any output"),
     ("-h, --help", "Show this help; changes nothing on disk"),
     ("-v, --version", "Show the script version"),
 )
@@ -119,7 +120,7 @@ TAKES_VALUE = frozenset(
 # Single-letter flags that can share one dash, as in `-bls`. `-j` and `-g` take
 # a value, so either ends a group: the rest of the group, or else the next
 # argument, is its value (`-bj8`, `-bj 8`, `-bg13`).
-GROUPABLE_FLAGS = frozenset("bclsdhv")
+GROUPABLE_FLAGS = frozenset("bclsdhvC")
 VALUE_LETTERS = frozenset("jg")
 
 # Line kinds. BODY lines are colored token by token; the others as a whole.
@@ -303,23 +304,52 @@ def expand_short_options(argv: list[str]) -> list[str]:
     return expanded
 
 
-def metadata_response(argv: list[str], color: bool = False) -> str | None:
-    """Answer `--help`/`--version`, or return None when neither was requested.
+def _options(argv: list[str]) -> list[str]:
+    """The options before `--`, expanded, without the values of options that take one.
 
-    This walk runs before the interpreter is resolved, so on that path it is
-    the only thing standing between `-- -h` and a help screen.
+    The launcher's walks run before the interpreter is resolved, so on that
+    path this is the only thing standing between `-- -h` and a help screen.
     """
     argv = expand_short_options(argv)
+    options: list[str] = []
     index = 0
-    while index < len(argv):
-        argument = argv[index]
-        if argument == "--":
-            return None
-        if argument in ("-h", "--help"):
+    while index < len(argv) and argv[index] != "--":
+        options.append(argv[index])
+        index += 2 if argv[index] in TAKES_VALUE else 1
+    return options
+
+
+def metadata_response(argv: list[str], color: bool = False) -> str | None:
+    """Answer `--help`/`--version`, or return None when neither was requested."""
+    for option in _options(argv):
+        if option in ("-h", "--help"):
             return usage_text(color)
-        if argument in ("-v", "--version"):
+        if option in ("-v", "--version"):
             return SCRIPT_VERSION + "\n"
-        if argument in TAKES_VALUE:
-            index += 1
-        index += 1
     return None
+
+
+def clear_screen_requested(argv: list[str]) -> bool:
+    return any(option in ("-C", "--clear-screen") for option in _options(argv))
+
+
+# What `clear` writes on xterm-compatible terminals: home the cursor, erase the
+# screen, then erase the scrollback.
+_CLEAR_SCREEN = "\033[H\033[2J\033[3J"
+
+
+def clear_screen(stream: TextIO) -> None:
+    """Clear the terminal behind `stream`; anything else is left untouched.
+
+    Escape codes written to a pipe or file would only corrupt the captured
+    output, so they are sent only to a terminal that understands them.
+    """
+    if os.environ.get("TERM", "dumb") == "dumb":
+        return
+    try:
+        if not stream.isatty():
+            return
+    except (AttributeError, ValueError):
+        return
+    stream.write(_CLEAR_SCREEN)
+    stream.flush()

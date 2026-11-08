@@ -98,9 +98,10 @@ def parse_arguments(argv: list[str]) -> Arguments:
             if arguments.config_path is not None:
                 raise UsageError("'--config' may only be specified once.")
             arguments.config_path = value
-        elif argument in ("-h", "--help", "-v", "--version"):
-            # Already answered before the config is loaded, so these stay
-            # side-effect free.
+        elif argument in ("-h", "--help", "-v", "--version", "-C", "--clear-screen"):
+            # The launcher acts on these before an interpreter is resolved:
+            # help and version so they stay side-effect free, and the screen
+            # is cleared so it happens before any other output.
             pass
         elif argument == "--":
             remainder = argv[index + 1 :]

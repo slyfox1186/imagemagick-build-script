@@ -9,7 +9,8 @@ is kept parseable on Python 3.10.
 Ordering here is load-bearing. `--help` and `--version` are answered before any
 interpreter resolution, because they are contractually free of side effects and
 resolving an interpreter can mean creating an environment and asking a
-question.
+question. `--clear-screen` acts before both, so the screen is cleared ahead of
+any output.
 
 Conda is optional and never required. The interpreter running this launcher
 is used when it is a stable Python 3.12 or newer. Otherwise an existing
@@ -322,7 +323,17 @@ def main(argv: list[str]) -> int:
     if REPOSITORY_ROOT not in sys.path:
         sys.path.insert(0, REPOSITORY_ROOT)
 
-    from magick_builder.usage import color_enabled, metadata_response
+    from magick_builder.usage import (
+        clear_screen,
+        clear_screen_requested,
+        color_enabled,
+        metadata_response,
+    )
+
+    # A re-exec'd launcher already cleared the screen; clearing again would
+    # erase what interpreter resolution reported.
+    if not os.environ.get(RESOLVED_GUARD) and clear_screen_requested(argv):
+        clear_screen(sys.stdout)
 
     answer = metadata_response(argv or ["--help"], color_enabled(sys.stdout))
     if answer is not None:

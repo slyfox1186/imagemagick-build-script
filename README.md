@@ -79,6 +79,8 @@ installing the result to `/usr/local`.
   question appeared.
 - Single-letter options can be grouped: `-bls` is `-b -l -s`, and `-bj8` is
   `-b -j 8`. The help screen is laid out in sections and colored on terminals.
+- `-C` (`--clear-screen`) clears the terminal before the script prints
+  anything, for example `python3 build-magick.py -bC`.
 - CMake configures never consult a host CMake package registry, Meson never
   downloads a subproject in place of a missing dependency, and a dead primary
   GNU mirror is abandoned after seconds instead of minutes.
@@ -179,6 +181,7 @@ Build options:
                                   build log is still written
 
 General options:
+  -C, --clear-screen              Clear the terminal screen before any output
   -h, --help                      Show this help; changes nothing on disk
   -v, --version                   Show the script version
 
@@ -221,6 +224,11 @@ nothing, never prompt for sudo, and never create an environment. On a terminal
 the help is colored; `NO_COLOR=1` turns color off, and piped or redirected
 output stays plain unless `FORCE_COLOR=1` is set. Arguments are validated
 before any config file is read.
+
+`--clear-screen` clears the screen and its scrollback, as `clear` does, before
+anything else happens, including `--help`. It does nothing when the output is
+piped or redirected, or when `TERM` is unset or `dumb`, so logs never collect
+escape codes.
 
 The default job count is the number of usable CPU threads (the affinity mask,
 reduced by a cgroup v2 CPU quota), capped so each job has 2 GiB of available
