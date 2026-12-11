@@ -15,6 +15,10 @@ from ..runtime.errors import BuildError
 from ..runtime.host import compiler_cpu_target, march
 from ..runtime.paths import safe_remove_tree
 
+HOST_PKG_CONFIG = "/usr/bin/pkg-config"
+FORTIFY_FLAGS = "-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3"
+LINK_HARDENING_FLAGS = "-Wl,-O1 -Wl,--as-needed -Wl,-z,relro -Wl,-z,now"
+
 # Every package has a consumer in this build; all are available on every
 # supported release:
 # - The toolchain and build systems the recipes run: build-essential, the
@@ -311,13 +315,14 @@ def compiler_flags(cpu_target: str) -> str:
     return f"-O3 -fPIC -pipe -march={march(cpu_target)} -fstack-protector-strong"
 
 
-def workspace_pkg_config_dirs(workspace: Path, multiarch: str) -> str:
+def system_pkg_config_dirs(multiarch: str) -> str:
     return ":".join(
         [
-            f"{workspace}/lib64/pkgconfig",
-            f"{workspace}/lib/{multiarch}/pkgconfig",
-            f"{workspace}/lib/pkgconfig",
-            f"{workspace}/share/pkgconfig",
+            f"/usr/lib/{multiarch}/pkgconfig",
+            "/usr/share/pkgconfig",
+            "/usr/lib/pkgconfig",
+            f"/lib/{multiarch}/pkgconfig",
+            "/lib/pkgconfig",
         ]
     )
 
@@ -361,12 +366,14 @@ def configure_environment(context: BuildContext) -> None:
             # the level. --as-needed stays a separate -Wl argument: libtool
             # reorders combined ones.
             "CPPFLAGS": f"-I{workspace}/include -I/usr/local/include -I/usr/include "
-            "-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3",
-            "LDFLAGS": f"-L{workspace}/lib64 -L{workspace}/lib -Wl,-O1 -Wl,--as-needed "
-            "-Wl,-z,relro -Wl,-z,now -Wl,-rpath,/usr/local/lib64:/usr/local/lib",
+            f"{FORTIFY_FLAGS}",
+            "LDFLAGS": f"-L{workspace}/lib64 -L{workspace}/lib {LINK_HARDENING_FLAGS} "
+            "-Wl,-rpath,/usr/local/lib64:/usr/local/lib",
             "GIT_CEILING_DIRECTORIES": str(context.cwd),
         }
     )
+    if not context.package_enabled("pkg-config"):
+        context.env["PKG_CONFIG"] = HOST_PKG_CONFIG
     set_multiarch_paths(context)
 
 
@@ -375,18 +382,9 @@ def set_multiarch_paths(context: BuildContext) -> None:
     completed = context.runner.capture([context.env["CC"], "-print-multiarch"], timeout=10)
     context.multiarch = completed.stdout.strip() or f"{os.uname().machine}-linux-gnu"
     tuple_ = context.multiarch
-    workspace_dirs = workspace_pkg_config_dirs(context.workspace, tuple_)
-    system_dirs = ":".join(
-        [
-            f"/usr/lib/{tuple_}/pkgconfig",
-            "/usr/share/pkgconfig",
-            "/usr/lib/pkgconfig",
-            f"/lib/{tuple_}/pkgconfig",
-            "/lib/pkgconfig",
-        ]
-    )
+    workspace_dirs = context.workspace_pkg_config_path
     context.env["PKG_CONFIG_PATH"] = workspace_dirs
-    context.env["PKG_CONFIG_LIBDIR"] = f"{workspace_dirs}:{system_dirs}"
+    context.env["PKG_CONFIG_LIBDIR"] = f"{workspace_dirs}:{system_pkg_config_dirs(tuple_)}"
 
 
 class SystemSetup:

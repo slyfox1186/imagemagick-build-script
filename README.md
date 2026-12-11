@@ -491,6 +491,11 @@ All state lives under `./build/` (override with `BUILD_ROOT=/path`):
   root. fontconfig and libxml2 are compiled to read the system's `/etc` and
   `/var`. A static build that still carries a shared library, a coder module
   or a bundled workspace library is refused before publication.
+- The workspace pkg-config uses the release configure script and the distribution
+  GLib development package. Its bootstrap uses the distribution resolver and
+  system metadata directories. Later builds search workspace metadata first.
+  A cached resolver is reused only if it runs and reports the current workspace
+  as its compiled metadata search path.
 - Every build command runs with an allowlisted environment, so a Conda or
   virtual environment cannot leak compilers, flags, or library paths into
   the native builds, and upstream build systems cannot discover this

@@ -29,6 +29,7 @@ from .self_contained import (
     SelfContainedInstall,
     audit_published_install,
 )
+from .system_setup import HOST_PKG_CONFIG
 
 # Part of the configure fingerprint. Bump it when the recipe changes what gets
 # built without changing a configure argument, so existing installs rebuild once.
@@ -127,10 +128,9 @@ def pkg_config_command(context: BuildContext) -> str:
     """The workspace pkg-config when it is built, otherwise the APT one."""
     if context.package_enabled("pkg-config"):
         return str(context.workspace / "bin/pkg-config")
-    found = context.runner.which("pkg-config")
-    if found is None:
+    if not os.access(HOST_PKG_CONFIG, os.X_OK):
         raise BuildError("No system pkg-config found and the workspace build is disabled.")
-    return found
+    return HOST_PKG_CONFIG
 
 
 STATIC_PKG_CONFIG_NAME = "magick-pkg-config"

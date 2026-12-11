@@ -228,6 +228,18 @@ class BuildContext:
 
     # -- artifacts -------------------------------------------------------
 
+    @property
+    def workspace_pkg_config_path(self) -> str:
+        return ":".join(
+            str(self.workspace / directory)
+            for directory in (
+                "lib64/pkgconfig",
+                f"lib/{self.multiarch}/pkgconfig",
+                "lib/pkgconfig",
+                "share/pkgconfig",
+            )
+        )
+
     def workspace_pc_exists(self, module: str) -> bool:
         return any(
             (self.workspace / directory / f"{module}.pc").is_file()
@@ -252,6 +264,14 @@ class BuildContext:
         A completion marker without usable output is a lie, so `build_done`
         refuses to write one and `build` rebuilds when the artifacts vanish.
         """
+        if key == "pkg-config":
+            tool = self.workspace / "bin/pkg-config"
+            if not tool.is_file():
+                return False
+            result = self.runner.capture([str(tool), "--variable=pc_path", "pkg-config"])
+            return (
+                result.returncode == 0 and result.stdout.strip() == self.workspace_pkg_config_path
+            )
         kind, *detail = registry.PACKAGES[key].artifact
         if kind == "bin":
             return os.access(self.workspace / "bin" / detail[0], os.X_OK)
