@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import IO
 
 from . import shellquote
+from .configure_progress import ConfigureProgress, configuration_tool
 from .download_progress import DownloadProgress, progress_arguments, terminal_progress
 from .errors import BuildError, SignalStop
 from .logging import Logger, format_duration, safe_text
@@ -307,9 +308,17 @@ class Runner:
         working_directory = str(cwd) if cwd is not None else NEUTRAL_DIRECTORY
 
         start = self._log_size() if not self.debug and self.log_file is not None else None
-        if progress_label or (self.debug and self.log_file is not None):
+        progress: DownloadProgress | ConfigureProgress | None = None
+        if progress_label:
+            progress = DownloadProgress(
+                progress_label, arguments, sys.stderr, verbose=self.debug or self.log_file is None
+            )
+        elif start is not None and not quiet and (tool := configuration_tool(arguments)):
+            if terminal_progress() and sys.stdout.isatty():
+                progress = ConfigureProgress(tool, sys.stderr)
+        if progress or (self.debug and self.log_file is not None):
             exit_code = self._run_teed(
-                arguments, working_directory, environment, stdin_text, progress_label
+                arguments, working_directory, environment, stdin_text, progress
             )
         else:
             with ExitStack() as stack:
@@ -335,7 +344,10 @@ class Runner:
         # measurable time would push the useful output off the screen.
         duration = self.logger.elapsed_seconds - started
         if exit_code == 0 and duration >= 30:
-            self.logger.time(f"finished in {format_duration(duration)}", quiet=quiet)
+            self.logger.time(
+                f"finished in {format_duration(duration)}",
+                quiet=quiet or isinstance(progress, ConfigureProgress),
+            )
         return exit_code
 
     def _run_teed(
@@ -344,7 +356,7 @@ class Runner:
         cwd: str | None,
         environment: Mapping[str, str],
         stdin_text: str | None,
-        progress_label: str,
+        progress: DownloadProgress | ConfigureProgress | None,
     ) -> int:
         """Stream a command's output while also recording it.
 
@@ -370,15 +382,12 @@ class Runner:
                 assert process.stdout is not None
                 output = process.stdout.fileno()
                 chunks = iter(lambda: os.read(output, 65536), b"")
-                if progress_label:
-                    progress = DownloadProgress(
-                        progress_label,
-                        arguments,
-                        sys.stderr,
-                        verbose=self.debug or self.log_file is None,
-                    )
+                if progress:
                     try:
-                        progress.stream(chunks, sink)
+                        if isinstance(progress, ConfigureProgress):
+                            progress.stream(output, sink)
+                        else:
+                            progress.stream(chunks, sink)
                         exit_code = process.wait()
                     except BaseException:
                         try:

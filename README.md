@@ -59,7 +59,7 @@ python3 build-magick.py --build
 
 ```text
 
-ImageMagick Build Script 3.2.1
+ImageMagick Build Script 3.2.2
 
 Usage: python3 build-magick.py <action> [options]
 
@@ -239,12 +239,21 @@ Building libjpeg-turbo - version 3.1.2
       -DCMAKE_EXPORT_PACKAGE_REGISTRY          = OFF
       -DCMAKE_EXPORT_NO_PACKAGE_REGISTRY       = ON
 
+[PROGRESS]  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━        CMake  00:02  done
 $ ninja -j24
 $ ninja install
 [DONE] libjpeg-turbo 3.1.2 built in 12s
 ```
 
 Meson settings have their own section too. For configure scripts, switches fill as many columns as fit. The terminal shows long compiler and linker options separately and uses `<workspace>` for repeated paths. Each `RUN` record in `build.log` retains the original command. Redirected output keeps setup commands on one line.
+
+During configuration, a single row shows the elapsed time and the latest activity that fits. A moving highlight means the command is still running. The bar fills when it succeeds. Scripts that print `checking` lines also get a count of completed checks. The total varies by system, so there is no estimated percentage.
+
+```text
+[PROGRESS]  ──────────━━━━━━━───────────────   361 checks  00:12  sys/stat.h
+```
+
+The full output goes to `build.log`. A failed command replays its output on screen. Use `--debug` to stream the output instead of showing the bar.
 
 ## Build state model
 
