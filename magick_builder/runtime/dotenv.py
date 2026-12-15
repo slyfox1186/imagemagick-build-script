@@ -37,8 +37,11 @@ def load_dotenv(
     path: Path,
     settings: Sequence[Setting],
     environ: MutableMapping[str, str] | None = None,
+    *,
+    declared_values: dict[str, str] | None = None,
 ) -> list[str]:
-    """Copy the declared assignments of `path` into `environ`; return warnings.
+    """
+    Copy the declared assignments of `path` into `environ`; return warnings.
 
     A variable already set in `environ` wins, so the shell can override the
     file for one run. A missing file sets nothing. An unreadable one raises
@@ -72,6 +75,8 @@ def load_dotenv(
             continue
         values[name] = _value(assigned)
     for name, value in values.items():
+        if declared_values is not None and value:
+            declared_values[name] = value
         if name not in target:
             target[name] = value
     return warnings

@@ -1,16 +1,8 @@
-"""Terminal and build-log output.
+"""
+Terminal and build-log output.
 
-Every structured record goes through `_emit` and `_record`, so the terminal
-and the build log cannot drift. The terminal reads like a shell session: each
-package opens with an underlined heading, commands echo after `$`, and short
-bracketed tags mark everything else. The log file carries the timeline
-instead, a wall-clock and elapsed stamp on every record.
-
-    Building libpng - version 1.6.58
-    ================================
-    [INFO] Downloading https://example.test/libpng-1.6.58.tar.gz as 'libpng-1.6.58.tar.gz'.
-    $ make -j24
-    [DONE] libpng 1.6.58 built in 8s
+On a terminal, group the setup options for each package. Keep the original
+argument order and full paths in the timestamped build log.
 
 Colors are the standard ANSI set so they follow the terminal's own theme.
 """
@@ -32,6 +24,7 @@ from . import shellquote
 # continuation never reads as a new command.
 COMMAND_INDENT = 4
 MIN_WRAP_WIDTH = 20
+DOWNLOAD_TAG = "[DOWNLOADING]"
 # Report rows (`Logger.field`) align their values in one column after a label
 # padded to this width; the longest label is "Total time".
 FIELD_LABEL_WIDTH = 10
@@ -41,6 +34,9 @@ _TAGS = {
     "STEP": "[STEP]",
     "OK": "[DONE]",
     "INFO": "[INFO]",
+    "NOTICE": "[NOTICE]",
+    "DOWNLOAD": DOWNLOAD_TAG,
+    "CONFIGURE": "[CONFIGURE]",
     "SKIP": "[SKIP]",
     "TIME": "[TIME]",
     "DEBUG": "[DEBUG]",
@@ -53,6 +49,9 @@ _TAG_COLOR = {
     "STEP": "blue",
     "OK": "green",
     "INFO": "green",
+    "NOTICE": "cyan",
+    "DOWNLOAD": "cyan",
+    "CONFIGURE": "cyan",
     "SKIP": "cyan",
     "TIME": "dim",
     "DEBUG": "dim",
@@ -61,8 +60,14 @@ _TAG_COLOR = {
     "ERROR": "red",
     "PROMPT": "magenta",
 }
-_BOLD_TAGS = ("OK", "WARN", "FAIL", "ERROR", "PROMPT")
+_BOLD_TAGS = ("OK", "NOTICE", "WARN", "FAIL", "ERROR", "PROMPT")
 _URL = re.compile(r"(https?://[^\s'\"]+)")
+_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def safe_text(text: str) -> str:
+    """Keep control sequences in tool diagnostics from reaching the terminal."""
+    return _CONTROLS.sub(lambda match: f"\\x{ord(match[0]):02x}", text)
 
 
 def _is_terminal(stream: TextIO) -> bool:
@@ -158,6 +163,8 @@ class Logger:
     def __init__(self, *, debug: bool = False) -> None:
         self.debug_enabled = debug
         self.log_file: Path | None = None
+        self._workspace: Path | None = None
+        self.log_incomplete = False
         # Records from before `attach_log`: the request, sudo and context checks
         # run before the old log may be truncated, and what they report belongs
         # in the new one.
@@ -192,7 +199,8 @@ class Logger:
 
     @staticmethod
     def _wrap(parts: list[Fragment], available: int | None) -> list[list[Fragment]]:
-        """Fold fragments into lines of at most `available` columns.
+        """
+        Fold fragments into lines of at most `available` columns.
 
         Breaks at a word separator when one fits, then at any space, and only
         then mid-word. The space a line breaks at is dropped; every other
@@ -244,7 +252,8 @@ class Logger:
         stream: TextIO | None = None,
         indent: int | None = None,
     ) -> None:
-        """Print one record: an optional lead such as a tag, then wrapped parts.
+        """
+        Print one record: an optional lead such as a tag, then wrapped parts.
 
         Continuation lines hang at `indent`, by default under the first word
         after the lead. Without a lead every line starts at `indent`.
@@ -274,39 +283,52 @@ class Logger:
     def _tag(self, level: str) -> Fragment:
         return (_TAGS.get(level, f"[{level}]"), _TAG_COLOR.get(level, ""), level in _BOLD_TAGS)
 
-    def attach_log(self, path: Path) -> None:
+    def attach_log(self, path: Path, *, workspace: Path | None = None) -> None:
         """Write to `path` from now on, starting with the records logged before it."""
         self.log_file = path
+        self._workspace = workspace
+        self.log_incomplete = False
         pending, self._pending = self._pending, []
         self._append(pending)
 
-    def write_log_records(self, level: str, lines: list[str], elapsed: str) -> None:
+    def _append(self, records: list[str]) -> None:
+        if self.log_file is None:
+            return
+        try:
+            if not self.log_file.is_file():
+                raise OSError("the log is missing or is not a regular file")
+            with self.log_file.open("a", encoding="utf-8", errors="backslashreplace") as handle:
+                handle.writelines(records)
+        except OSError as error:
+            if not self.log_incomplete:
+                self.log_incomplete = True
+                # Calling warn() here would try to write to the same broken log.
+                self._emit(
+                    self._tag("WARN"),
+                    self._text_parts(
+                        safe_text(
+                            f"Build log '{self.log_file}' is incomplete ({error}). "
+                            "Save the terminal output and check disk space and write permissions."
+                        )
+                    ),
+                    stream=self._err,
+                )
+
+    def _record(self, level: str, message: str) -> None:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        records = [f"{stamp} [{elapsed}] {level:<5} {text}\n" for text in lines]
+        elapsed = format_elapsed(self.elapsed_seconds)
+        records = [
+            f"{stamp} [{elapsed}] {level:<5} {text}\n" for text in message.splitlines() or [""]
+        ]
         if self.log_file is None:
             self._pending.extend(records)
             return
         self._append(records)
 
-    def _append(self, records: list[str]) -> None:
-        if self.log_file is None or not self.log_file.is_file():
-            return
-        try:
-            with self.log_file.open("a", encoding="utf-8") as handle:
-                handle.writelines(records)
-        except OSError:
-            # A log that cannot be written must not take the build down; the
-            # terminal copy of every record has already been printed.
-            pass
-
-    def _record(self, level: str, message: str) -> None:
-        self.write_log_records(
-            level, message.splitlines() or [""], format_elapsed(self.elapsed_seconds)
-        )
-
     @staticmethod
     def _text_parts(message: str, style: str = "") -> list[Fragment]:
-        """Split only around URLs, so a message's own spacing survives verbatim.
+        """
+        Split only around URLs, so a message's own spacing survives verbatim.
 
         Aligned records such as the hardware summary pad with runs of spaces,
         and a URL inside quotes stays against its quotes.
@@ -319,9 +341,13 @@ class Logger:
 
     def line(self, level: str, message: str, *, stream: TextIO | None = None) -> None:
         """Render one record and append it to the build log."""
+        message = safe_text(message)
         for index, text in enumerate(message.splitlines() or [""]):
             if index == 0:
                 self._emit(self._tag(level), self._text_parts(text), stream=stream)
+                continue
+            if not text:
+                print(file=stream if stream is not None else self._out)
                 continue
             # A wrapped follow-up line hangs under its own indented text, so
             # an indented row reads as one.
@@ -334,31 +360,151 @@ class Logger:
             )
         self._record(level, message)
 
-    def _command(
-        self,
-        message: str,
-        arguments: Sequence[str] | None,
-        *,
-        quiet: bool = False,
-        shown: str | None = None,
-    ) -> None:
-        if arguments is not None:
-            message = shellquote.join(list(arguments))
-            words = [shellquote.quote(word) for word in arguments]
-            raw = list(arguments)
-        else:
-            words = raw = message.split(" ")
-        if shown is not None:
-            words = raw = shown.split(" ")
-        if not quiet or self.debug_enabled:
+    def _show_settings(self, title: str, rows: list[tuple[str, str]], width: int) -> None:
+        self._emit(None, [(title, "cyan", True)], indent=COMMAND_INDENT)
+        indent = COMMAND_INDENT + 2
+        available = width - indent - len(" = ")
+        longest = max(
+            (len(key) for key, value in rows if len(key) + len(value) <= available), default=0
+        )
+        for key, value in rows:
+            state = value.lower()
+            if state in ("on", "yes", "true", "enabled"):
+                style = "green"
+            elif state in ("off", "no", "false", "disabled"):
+                style = ""
+            else:
+                style = "yellow"
+            shown = (value, style, True)
+            if max(len(key), longest) + len(value) <= available:
+                self._emit(
+                    None,
+                    [(key.ljust(longest), "", False), (" = ", "dim", False), shown],
+                    indent=indent,
+                )
+            else:
+                self._emit(None, [(key, "", False)], indent=indent)
+                self._emit((" " * (indent + 2) + "=", "dim", False), [shown])
+
+    def _show_flags(self, rows: list[tuple[str, str]], width: int) -> None:
+        self._emit(None, [("Compiler and linker flags", "cyan", True)], indent=COMMAND_INDENT)
+        indent = COMMAND_INDENT + 2
+        longest = max(len(key) for key, _ in rows)
+        for key, value in rows:
+            # Show a search directory once per option. Repeated libraries can
+            # affect resolution order, so keep every other argument in place.
+            paths: set[str] = set()
+            flags: list[Fragment] = []
+            for flag in value.split():
+                path = flag.startswith(("-I/", "-L/", "-I<workspace>/", "-L<workspace>/"))
+                if path:
+                    if flag in paths:
+                        continue
+                    paths.add(flag)
+                flags.append((flag, "cyan" if path else "yellow", not path))
+            label = " " * indent + key.ljust(longest)
+            if width - len(label) < 24:
+                self._emit(None, [(key, "", True)], indent=indent)
+                self._emit(None, _spaced(flags), indent=indent + 2)
+            else:
+                self._emit((label, "", True), _spaced(flags), indent=len(label) + 1)
+
+    def _show_switches(self, switches: list[str], width: int) -> None:
+        self._emit(None, [("Switches", "cyan", True)], indent=COMMAND_INDENT)
+        indent = COMMAND_INDENT + 2
+        cell = max(map(len, switches)) + 2
+        columns = max(1, (width - indent + 2) // cell)
+        for start in range(0, len(switches), columns):
+            row = switches[start : start + columns]
             parts: list[Fragment] = []
-            for position, (word, rendered) in enumerate(zip(raw, words, strict=True)):
-                if word.startswith(("http://", "https://")):
-                    parts.append((rendered, "cyan", False))
-                else:
-                    parts.append((rendered, "", position == 0))
-            self._emit(("$", "dim", False), _spaced(parts), indent=COMMAND_INDENT)
-        self._record("RUN", message)
+            for index, switch in enumerate(row):
+                enabled = switch.startswith(("--enable-", "--with-"))
+                text = switch if index == len(row) - 1 else switch.ljust(cell)
+                parts.append((text, "green" if enabled else "", False))
+            self._emit(None, parts, indent=indent)
+
+    def _echo(self, words: list[str], *, grouped: bool = False) -> None:
+        parts = [
+            (word, "cyan" if word.startswith(("http://", "https://")) else "", index == 0)
+            for index, word in enumerate(words)
+        ]
+        lead = self._tag("CONFIGURE") if grouped else ("$", "dim", False)
+        self._emit(lead, _spaced(parts), indent=COMMAND_INDENT)
+
+    def _show_command(self, words: list[str], arguments: Sequence[str]) -> None:
+        width = self._width(self._out)
+        tool = Path(words[0]).name if words else ""
+        if not width:
+            self._echo(words)
+            return
+        if words[:2] == ["meson", "setup"]:
+            start = 3  # The build directory belongs with the command.
+        elif tool == "sh" and len(words) > 1 and Path(words[1]).name == "configure":
+            start = 2
+        elif tool in ("cmake", "configure") or (
+            tool == "make" and any(word.startswith("LDLOADLIBS=") for word in words)
+        ):
+            start = 1
+        else:
+            self._echo(words)
+            return
+
+        head = words[:start]
+        options: list[tuple[str, str]] = []
+        settings: list[tuple[str, str]] = []
+        switches: list[str] = []
+        flags: list[tuple[str, str]] = []
+        for index, word in enumerate(words[start:], start):
+            key, equals, value = word.partition("=")
+            if equals and key in (
+                "CFLAGS",
+                "CPPFLAGS",
+                "CXXFLAGS",
+                "LDFLAGS",
+                "LIBS",
+                "LDDLFLAGS",
+                "LDLOADLIBS",
+            ):
+                raw = arguments[index].partition("=")[2]
+                flags.append((key, raw if raw.strip() and raw.isprintable() else value or "''"))
+            elif tool == "cmake" and not (equals and key.startswith("-D")):
+                head.append(word)
+            elif tool == "make" and not equals:
+                head.append(word)
+            elif not equals:
+                switches.append(word)
+            elif (tool == "cmake" and key.startswith("-DCMAKE_")) or (
+                tool == "meson" and key.startswith("--")
+            ):
+                settings.append((key, value or "''"))
+            else:
+                options.append((key, value or "''"))
+
+        if not (options or settings or flags or switches):
+            self._echo(words)
+            return
+        self._echo(head, grouped=tool != "make")
+        if self._workspace is not None:
+            workspace = str(self._workspace)
+            if any(workspace + "/" in value for _, value in options + settings + flags):
+                self._emit(
+                    None,
+                    [("<workspace> = ", "dim", False), (safe_text(workspace), "cyan", False)],
+                    indent=COMMAND_INDENT,
+                )
+                for group in (options, settings, flags):
+                    for index, (key, value) in enumerate(group):
+                        group[index] = (key, value.replace(workspace + "/", "<workspace>/"))
+        if options:
+            self._show_settings("Package options", options, width)
+        if settings:
+            title = "Meson settings" if tool == "meson" else "CMake settings"
+            self._show_settings(title, settings, width)
+        if flags:
+            self._show_flags(flags, width)
+        if switches:
+            self._show_switches(switches, width)
+        self._blank()
 
     # -- package lifecycle ------------------------------------------------
 
@@ -396,14 +542,23 @@ class Logger:
         )
         self._record("SKIP", record or f"{key} {version} {note}")
 
-    def package_failed(self, key: str, version: str, reason: str) -> None:
-        name = f"{key} {version}".strip()
+    def package_failed(
+        self, key: str, version: str, reason: str, details: Sequence[str] = ()
+    ) -> None:
+        name = safe_text(f"{key} {version}".strip())
+        reason, *more = safe_text(reason).splitlines() or ["Unknown package error"]
         self._emit(
             self._tag("FAIL"),
             [(f"{name}:", "red", True), (" ", "", False), *self._text_parts(reason)],
             stream=self._err,
         )
         self._record("ERROR", f"{name} {reason}")
+        for detail in (*more, *details):
+            for line in safe_text(detail).splitlines():
+                self._emit(
+                    None, self._text_parts(line, "dim"), stream=self._err, indent=self._text_column
+                )
+                self._record("ERROR", line)
 
     def summary(self, built: int, reused: int, failed: int, elapsed: str) -> None:
         counts: list[Fragment] = [(f"{built} built", "green", True)]
@@ -415,7 +570,8 @@ class Logger:
         self.field("Total time", [(elapsed, "", True)])
 
     def field(self, label: str, value: str | Sequence[Fragment]) -> None:
-        """One `label  value` row of a report.
+        """
+        One `label  value` row of a report.
 
         Labels share one column and values the next, so a block of rows reads
         as a table; a long value wraps under its own column, not the label's.
@@ -424,12 +580,54 @@ class Logger:
         self._emit((f"  {label:<{FIELD_LABEL_WIDTH}} ", "cyan", False), parts)
         self._record("INFO", f"{label}: " + "".join(text for text, _style, _bold in parts))
 
-    def block(self, lines: Sequence[Sequence[Fragment]], *, indent: int = 2) -> None:
-        """Untagged lines set off from the records above, such as a table before a prompt."""
+    def cleanup_preview(
+        self, folders: Sequence[tuple[Path, int | None]], *, has_build: bool
+    ) -> None:
+        """Show every deletion target and keep wrapped choices aligned with their text."""
+        self.banner("Review cleanup")
+        rows = []
+        for index, (path, size) in enumerate(folders):
+            label = "Build folder" if has_build and index == 0 else "Old folder"
+            value = str(path)
+            if not value.isprintable():
+                value = repr(value)
+            if len(folders) > 1:
+                shown = format_size(size) if size is not None else "size unknown"
+                value += f"  ({shown})"
+            rows.append((label, value))
+
+        sizes = [size for _, size in folders if size is not None]
+        estimate = (
+            f"About {format_size(sum(sizes))}"
+            if len(sizes) == len(folders)
+            else "Unknown. Could not measure every folder."
+        )
+        rows.extend(
+            [("Space to free", estimate), ("Unchanged", "Installed ImageMagick and its settings")]
+        )
+        width = self._width(self._out)
+        column = max(len(label) for label, _ in rows) + 1
+        for label, value in rows:
+            lead = f"  {label:<{column}}"
+            if width and len(lead) + 1 + len(value) > width:
+                self._emit(None, [(label, "cyan", True)], indent=2)
+                self._emit(None, [(value, "", False)], indent=4)
+            else:
+                self._emit((lead, "cyan", True), [(value, "", False)])
+            self._record("INFO", f"{label}: {value}")
+
         self._blank()
-        for line in lines:
-            self._emit(None, list(line), indent=indent)
-            self._record("INFO", "".join(text for text, _style, _bold in line))
+        target = "this folder" if len(folders) == 1 else "these folders"
+        keep = f"Keep {target}"
+        if has_build:
+            keep += " to reuse completed work and speed up the next build"
+        choices = [
+            ("Yes)", "red", f"Delete all sources, libraries, records and logs in {target}."),
+            ("No)", "green", f"{keep}. Enter selects No."),
+        ]
+        for choice, style, message in choices:
+            self._emit((f"  {choice:<5}", style, True), [(message, "", False)])
+            self._record("INFO", f"{choice} {message}")
 
     def farewell(self, url: str) -> None:
         """The closing lines of a successful run, after any cleanup prompt."""
@@ -457,6 +655,23 @@ class Logger:
     def info(self, message: str) -> None:
         self.line("INFO", message)
 
+    def notice(self, message: str) -> None:
+        """Highlight an expected outcome that needs no corrective action."""
+        self.line("NOTICE", message)
+
+    def dotenv_settings(self, rows: Sequence[tuple[str, str, str]]) -> None:
+        self.banner("Custom .env settings")
+        for name, value, note in rows:
+            shown = value if value.isprintable() and " " not in value else repr(value)
+            suffix = f" ({note})" if note else ""
+            self._emit(
+                None,
+                [(f"{name}=", "cyan", True), (shown, "yellow", True), (suffix, "", False)],
+                indent=2,
+            )
+            self._record("INFO", f"{name}={shown}{suffix}")
+        self._blank()
+
     def compiler(self, label: str, banner: str, location: str) -> None:
         """A selected compiler's version banner, highlighted like a package name."""
         self._emit(
@@ -470,13 +685,15 @@ class Logger:
         )
         self._record("INFO", f"{label}: '{banner}' ({location}).")
 
-    def get(self, url: str, filename: str = "", note: str = "") -> None:
+    def get(self, url: str, filename: str = "", note: str = "", *, progress: bool = False) -> None:
         if note:
             self.line("INFO", f"{url} {note}.")
-        elif filename:
-            self.line("INFO", f"Downloading {url} as '{filename}'.")
+            return
+        message = f"Downloading {url} as '{filename}'." if filename else f"Downloading {url}."
+        if progress and _is_terminal(self._out) and not self.debug_enabled:
+            self._record("DOWNLOAD", message)
         else:
-            self.line("INFO", f"Downloading {url}.")
+            self.line("DOWNLOAD", message)
 
     def extracted(self, name: str) -> None:
         self.line("INFO", f"File extracted: '{name}'.")
@@ -492,21 +709,24 @@ class Logger:
 
     def run(
         self,
-        message: str,
+        message: str = "",
         *,
         arguments: Sequence[str] | None = None,
         quiet: bool = False,
         shown: str | None = None,
     ) -> None:
-        """Echo a command as `$ command`.
-
-        A quiet command, such as the download transport already announced by
-        its own record, reaches the terminal only with --debug; the log file
-        records it either way. `shown` replaces the terminal text only, so a
-        command carrying a long file list can print one readable line while
-        the log keeps every argument.
-        """
-        self._command(message, arguments, quiet=quiet, shown=shown)
+        """Group setup options only on terminals. Preserve every argument in the log."""
+        if arguments is not None:
+            words = [shellquote.quote(word) for word in arguments]
+            message = " ".join(words)
+        else:
+            words = message.split(" ")
+        if not quiet or self.debug_enabled:
+            if shown is not None or arguments is None:
+                self._echo(shown.split(" ") if shown is not None else words)
+            else:
+                self._show_command(words, arguments)
+        self._record("RUN", message)
 
     def time(self, message: str, *, quiet: bool = False) -> None:
         if quiet and not self.debug_enabled:
@@ -520,7 +740,8 @@ class Logger:
             self.line("DEBUG", message)
 
     def prompt(self, question: str) -> str:
-        """Ask on the terminal under a `[PROMPT]` tag and record the answer.
+        """
+        Ask on the terminal under a `[PROMPT]` tag and record the answer.
 
         EOFError propagates so each caller keeps its own no-answer policy.
         """
@@ -536,11 +757,13 @@ class Logger:
 
     def hint(self, message: str) -> None:
         """A dim follow-up under the previous record's text, such as a log location."""
+        message = safe_text(message)
         self._emit(None, [(message, "dim", False)], indent=self._text_column)
         self._record("INFO", message)
 
     def warn(self, message: str) -> None:
-        """Diagnostics go to stderr on purpose.
+        """
+        Diagnostics go to stderr on purpose.
 
         Several helpers are consumed for their return value while a caller
         redirects stdout; a warning there would corrupt the captured result.
@@ -548,6 +771,7 @@ class Logger:
         self.line("WARN", message, stream=self._err)
 
     def error(self, message: str) -> None:
+        message = safe_text(message)
         lines = message.splitlines() or [""]
         tag = self._tag("ERROR")
         self._emit(tag, self._text_parts(lines[0], "red"), stream=self._err)

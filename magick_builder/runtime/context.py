@@ -394,7 +394,6 @@ class BuildContext:
             self.invalidate(consumer)
         if registry.PACKAGES[key].kind is registry.Kind.LIBRARY:
             self.invalidate("imagemagick")
-        self.packages_built += 1
         self._package_started = self.logger.elapsed_seconds
         self._package_in_progress = key
         self._package_version = version
@@ -410,6 +409,7 @@ class BuildContext:
         self.packages.mkdir(parents=True, exist_ok=True)
         write_marker(self.marker_path(key), version, commit)
         self.pin_path(key).unlink(missing_ok=True)
+        self.packages_built += 1
         if self._package_in_progress == key:
             duration = format_duration(self.logger.elapsed_seconds - self._package_started)
             self.logger.package_done(key, version, duration)

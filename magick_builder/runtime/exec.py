@@ -10,6 +10,7 @@ structurally impossible instead of enumerably unlikely.
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import signal
@@ -23,8 +24,9 @@ from pathlib import Path
 from typing import IO
 
 from . import shellquote
+from .download_progress import DownloadProgress, progress_arguments, terminal_progress
 from .errors import BuildError, SignalStop
-from .logging import Logger, format_duration
+from .logging import Logger, format_duration, safe_text
 
 # Supported hosts provide the bootstrap toolchain in these administrator-
 # controlled locations. Starting from a deterministic base prevents an
@@ -218,31 +220,34 @@ class Runner:
 
     # -- logging helpers -------------------------------------------------
 
-    def _log_size(self) -> int:
-        if self.log_file is None or not self.log_file.is_file():
-            return 0
+    def _log_size(self) -> int | None:
+        if self.log_file is None:
+            return None
         try:
             return self.log_file.stat().st_size
-        except OSError:
-            return 0
+        except OSError as error:
+            self.logger.warn(
+                f"Cannot locate the start of command output in '{self.log_file}' ({error}). Check access to the log. Automatic replay is unavailable for this command."
+            )
+            return None
 
-    def _replay_log(self, start: int) -> None:
-        """Replay only the failed command's newly appended output.
-
-        The original stays in the log, so this is written straight to stderr
-        rather than through the logger, which would duplicate it there.
-        """
-        if self.log_file is None or not self.log_file.is_file():
+    def _replay_log(self, start: int | None) -> None:
+        """Read the failed command's output without copying it back into the log."""
+        if self.log_file is None or start is None:
             return
         try:
-            with self.log_file.open("rb") as handle:
-                handle.seek(start)
-                sys.stderr.write("\n")
-                for payload in iter(lambda: handle.read(65536), b""):
-                    sys.stderr.buffer.write(payload)
-                sys.stderr.flush()
-        except OSError:
-            return
+            with self.log_file.open("rb") as source:
+                source.seek(start)
+                with io.TextIOWrapper(
+                    source, encoding="utf-8", errors="replace", newline=""
+                ) as handle:
+                    for payload in iter(lambda: handle.read(65536), ""):
+                        sys.stderr.write(safe_text(payload))
+                    sys.stderr.flush()
+        except OSError as error:
+            self.logger.warn(
+                f"Could not replay the failed command's output from '{self.log_file}' ({error}). Check read access to the log."
+            )
 
     # -- execution -------------------------------------------------------
 
@@ -255,6 +260,7 @@ class Runner:
         stdin_text: str | None = None,
         quiet: bool = False,
         display: str | None = None,
+        download: str = "",
     ) -> int:
         try:
             return self._run_logged(
@@ -264,6 +270,7 @@ class Runner:
                 stdin_text=stdin_text,
                 quiet=quiet,
                 display=display,
+                progress_label=download if download and terminal_progress() else "",
             )
         except FileNotFoundError as error:
             self.logger.error(f"Unable to run command: {error}")
@@ -280,6 +287,7 @@ class Runner:
         stdin_text: str | None = None,
         quiet: bool = False,
         display: str | None = None,
+        progress_label: str = "",
     ) -> int:
         """Run a command, log it, and return its status instead of raising.
 
@@ -291,16 +299,19 @@ class Runner:
         """
         if not arguments:
             raise BuildError("run_logged() called without a command.")
-        command_display = shellquote.join(list(arguments))
-        self.logger.run(command_display, arguments=arguments, quiet=quiet, shown=display)
+        if progress_label:
+            arguments = progress_arguments(arguments)
+        self.logger.run(arguments=arguments, quiet=quiet or bool(progress_label), shown=display)
         started = self.logger.elapsed_seconds
         environment = self.child_environment(env_overrides)
         working_directory = str(cwd) if cwd is not None else NEUTRAL_DIRECTORY
 
-        if self.debug and self.log_file is not None:
-            exit_code = self._run_teed(arguments, working_directory, environment, stdin_text)
+        start = self._log_size() if not self.debug and self.log_file is not None else None
+        if progress_label or (self.debug and self.log_file is not None):
+            exit_code = self._run_teed(
+                arguments, working_directory, environment, stdin_text, progress_label
+            )
         else:
-            start = self._log_size()
             with ExitStack() as stack:
                 # Without a log file, output goes straight to the terminal.
                 sink = (
@@ -316,8 +327,8 @@ class Runner:
                 ) as process:
                     process.communicate(stdin_text.encode() if stdin_text is not None else None)
                     exit_code = process.wait()
-            if exit_code != 0:
-                self._replay_log(start)
+        if exit_code != 0:
+            self._replay_log(start)
 
         # Only the slow commands get a timing line. A compile that ran for
         # twenty minutes is worth recording; a version probe that took no
@@ -333,6 +344,7 @@ class Runner:
         cwd: str | None,
         environment: Mapping[str, str],
         stdin_text: str | None,
+        progress_label: str,
     ) -> int:
         """Stream a command's output while also recording it.
 
@@ -340,10 +352,10 @@ class Runner:
         debug flag the log is the artifact the user asked for, and silently
         producing a partial one would make a bug report misleading.
         """
-        assert self.log_file is not None
+        log_file = self.log_file or Path(os.devnull)
         # A file-backed input avoids a pipe deadlock when a child produces
         # output before reading all its input. Output remains bounded chunks.
-        with self.log_file.open("ab") as sink, tempfile.TemporaryFile() as source:
+        with log_file.open("ab") as sink, tempfile.TemporaryFile() as source:
             if stdin_text is not None:
                 source.write(stdin_text.encode())
                 source.seek(0)
@@ -356,13 +368,33 @@ class Runner:
                 stdin=source if stdin_text is not None else None,
             ) as process:
                 assert process.stdout is not None
-                output = process.stdout
-                for chunk in iter(lambda: os.read(output.fileno(), 65536), b""):
-                    sys.stdout.buffer.write(chunk)
-                    sys.stdout.flush()
-                    sink.write(chunk)
+                output = process.stdout.fileno()
+                chunks = iter(lambda: os.read(output, 65536), b"")
+                if progress_label:
+                    progress = DownloadProgress(
+                        progress_label,
+                        arguments,
+                        sys.stderr,
+                        verbose=self.debug or self.log_file is None,
+                    )
+                    try:
+                        progress.stream(chunks, sink)
+                        exit_code = process.wait()
+                    except BaseException:
+                        try:
+                            progress.draw("stopped")
+                        except (OSError, ValueError):
+                            pass
+                        raise
+                    progress.draw("done" if exit_code == 0 else "failed")
+                else:
+                    for chunk in chunks:
+                        sys.stdout.buffer.write(chunk)
+                        sys.stdout.flush()
+                        sink.write(chunk)
+                    exit_code = process.wait()
                 sink.flush()
-                return process.wait()
+                return exit_code
 
     def execute(
         self,

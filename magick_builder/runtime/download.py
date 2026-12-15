@@ -23,6 +23,7 @@ from enum import Enum, auto
 from pathlib import Path
 
 from . import shellquote
+from .download_progress import terminal_progress
 from .errors import BuildError
 from .exec import Runner
 from .logging import Logger
@@ -409,9 +410,9 @@ class Downloader:
             "bytes: %{size_download}; URL: %{url_effective}\n",
             url,
         ]
-        self.logger.get(url, filename)
+        self.logger.get(url, filename, progress=terminal_progress())
         # The record above names the URL; the transport flags only matter in --debug.
-        if self.runner.run_logged(arguments, quiet=True) != 0:
+        if self.runner.run_logged(arguments, quiet=True, download=filename) != 0:
             self._discard(temporary)
             self.logger.warn(f"Failed to download '{filename}'.")
             return False

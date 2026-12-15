@@ -24,7 +24,7 @@ import termios
 import textwrap
 from typing import TextIO
 
-SCRIPT_VERSION = "3.2.0"
+SCRIPT_VERSION = "3.2.1"
 SCRIPT_NAME = "build-magick.py"
 COMMAND = "python3 " + SCRIPT_NAME
 

@@ -22,7 +22,14 @@ from .config import BuildSettings, Selection, load_config
 from .runtime.build_lock import take_over_build_lock
 from .runtime.context import BuildContext, link_mode
 from .runtime.dotenv import load_dotenv
-from .runtime.errors import ISSUE_TRACKER_URL, REPOSITORY_URL, BuildError, SignalStop, UsageError
+from .runtime.errors import (
+    ISSUE_TRACKER_URL,
+    REPOSITORY_URL,
+    BuildError,
+    SignalStop,
+    UsageError,
+    failure_details,
+)
 from .runtime.exec import Runner, base_environment, notify_failure
 from .runtime.host import (
     cgroup_cpu_limit,
@@ -34,7 +41,7 @@ from .runtime.host import (
     target_isa_level,
     usable_threads,
 )
-from .runtime.logging import Fragment, Logger, format_duration, format_size
+from .runtime.logging import Logger, format_duration, format_size
 from .runtime.paths import (
     DirectoryLock,
     canonicalize,
@@ -124,71 +131,8 @@ def _combined_size(paths: list[Path]) -> int | None:
     return total
 
 
-def _folder_label(path: Path, repository: Path) -> str:
-    return f"{path.relative_to(repository) if path.is_relative_to(repository) else path}/"
-
-
 def is_legacy_root(path: Path, repository: Path) -> bool:
     return path.parent == repository and path.name in LEGACY_BUILD_ROOT_NAMES
-
-
-def cleanup_summary(
-    repository: Path, build_root: Path | None, old_roots: list[Path]
-) -> list[list[Fragment]]:
-    """What a yes to the cleanup prompt deletes, one row per folder with its size.
-
-    Cache folders are not listed: cleanup deletes them before asking.
-    """
-    rows: list[tuple[str, list[Path], str]] = []
-    if build_root is not None:
-        rows.append(
-            (
-                _folder_label(build_root, repository),
-                [build_root],
-                "Downloaded sources, compiled libraries and the build log",
-            )
-        )
-    rows.extend(
-        (_folder_label(path, repository), [path], "Old build folder from an earlier version")
-        for path in old_roots
-    )
-
-    sizes = [_combined_size(paths) for _label, paths, _description in rows]
-    shown = ["" if size is None else format_size(size) for size in sizes]
-    label_width = max(len(label) for label, _paths, _description in rows)
-    size_width = max(len(text) for text in shown)
-    known = [size for size in sizes if size is not None]
-    header: list[Fragment] = (
-        [
-            ("Cleanup will free ", "", True),
-            (format_size(sum(known)), "green", True),
-            (" by deleting:", "", True),
-        ]
-        if len(known) == len(sizes)
-        else [("Cleanup will delete:", "", True)]
-    )
-    lines: list[list[Fragment]] = [header]
-    lines += [
-        [
-            (f"  {label:<{label_width}}  ", "yellow", False),
-            (f"{text:>{size_width}}", "", True),
-            (f"  {description}", "dim", False),
-        ]
-        for (label, _paths, description), text in zip(rows, shown, strict=True)
-    ]
-    lines.append([("Your installed ImageMagick and its settings are not affected.", "dim", False)])
-    if build_root is not None:
-        lines.append(
-            [
-                (
-                    f'Answering "no" keeps {_folder_label(build_root, repository)} and makes the '
-                    "next build faster.",
-                    "dim",
-                    False,
-                )
-            ]
-        )
-    return lines
 
 
 # Bump when a workspace package's recipe changes what it compiles in, so
@@ -216,6 +160,7 @@ class Orchestrator:
         self.argv = argv
         self.invocation_dir = Path.cwd()
         self.logger = Logger()
+        self.dotenv_values: dict[str, str] = {}
         self.runner = Runner(self.logger, base_environment())
         self.build_root = Path()
         self.context: BuildContext | None = None
@@ -322,7 +267,7 @@ class Orchestrator:
         """
         log_file = self.build_root / "build.log"
         log_file.write_text("", encoding="utf-8")
-        self.logger.attach_log(log_file)
+        self.logger.attach_log(log_file, workspace=self.build_root / "workspace")
         self.runner.log_file = log_file
 
     # -- build context ---------------------------------------------------
@@ -424,11 +369,18 @@ class Orchestrator:
                 targets.append(candidate)
         return targets
 
+    def _review_cleanup(self, build_root: Path | None, old_roots: list[Path]) -> bool | None:
+        folders = [build_root, *old_roots] if build_root is not None else old_roots
+        self.logger.cleanup_preview(
+            [(path, tree_size(path)) for path in folders], has_build=build_root is not None
+        )
+        return self._ask("Delete these folders?" if len(folders) > 1 else "Delete this folder?")
+
     def _ask(self, question: str) -> bool | None:
         """yes/no from an interactive terminal; None when there is no answer."""
         while True:
             try:
-                choice = self.logger.prompt(f"{question} (yes/no): ").strip().lower()
+                choice = self.logger.prompt(f"{question} (yes/NO) ").strip().lower()
             except EOFError:
                 print()
                 return None
@@ -490,10 +442,8 @@ class Orchestrator:
         old_roots = self._old_roots()
         if not root.exists():
             self.logger.info(f"Build root does not exist; nothing to clean: '{root}'.")
-            if old_roots and sys.stdin.isatty():
-                self.logger.block(cleanup_summary(canonicalize(self.repo_root), None, old_roots))
-                if self._ask("Delete these folders?"):
-                    self._remove_old_roots(old_roots)
+            if old_roots and sys.stdin.isatty() and self._review_cleanup(None, old_roots):
+                self._remove_old_roots(old_roots)
             return
         resolved = canonicalize(root)
         assert_safe_build_root(resolved, self.repo_root)
@@ -515,8 +465,7 @@ class Orchestrator:
                 self.logger.info(f"Non-interactive session; build files preserved: '{resolved}'.")
                 self.logger.hint(f"Remove them later with: python3 {SCRIPT_NAME} --cleanup")
                 return
-            self.logger.block(cleanup_summary(canonicalize(self.repo_root), resolved, old_roots))
-            if not self._ask("Delete these folders?"):
+            if not self._review_cleanup(resolved, old_roots):
                 self.logger.info(f"Build files preserved: '{resolved}'.")
                 return
             try:
@@ -667,7 +616,17 @@ class Orchestrator:
         self.runner.require_sudo()
         self.start_build_log()
 
-        self.logger.banner(f"ImageMagick Build Script {SCRIPT_VERSION}")
+        rows = []
+        for name, value in self.dotenv_values.items():
+            note = ""
+            if os.environ.get(name) != value:
+                note = "overridden by the shell"
+            elif name == "FORCE_COLOR" and os.environ.get("NO_COLOR"):
+                note = "disabled by NO_COLOR"
+            rows.append((name, value, note))
+        if rows:
+            self.logger.dotenv_settings(rows)
+        self.logger.banner("Build Configuration")
         self.logger.info(f"Build root: {context.cwd}")
         self.report_host(context)
         self.logger.info(
@@ -679,7 +638,7 @@ class Orchestrator:
         self.logger.info(f"Selected packages: {selected} of {len(registry.PACKAGE_NAMES)}")
         self.logger.info("Completed packages are reused; 'already built' does not mean disabled.")
         if context.latest:
-            self.logger.info("Version refresh requested: recorded versions will be re-resolved.")
+            self.logger.notice("Version refresh requested: recorded versions will be re-resolved.")
 
         with self.host_mutation_lock():
             SystemSetup(context).run()
@@ -695,7 +654,8 @@ class Orchestrator:
         report_success(context)
         if context.packages_disabled:
             self.logger.field("Disabled", _counted(context.packages_disabled, "package"))
-        self.logger.field("Build log", str(context.log_file))
+        suffix = " (incomplete)" if self.logger.log_incomplete else ""
+        self.logger.field("Build log", f"{context.log_file}{suffix}")
         self.logger.summary(
             built=context.packages_built,
             reused=context.packages_already_built,
@@ -721,6 +681,8 @@ class Orchestrator:
 
         arguments = parse_arguments(self.argv)
         self.logger.debug_enabled = self.runner.debug = arguments.debug
+        if arguments.build:
+            self.logger.banner(f"ImageMagick Build Script {SCRIPT_VERSION}")
         settings = BuildSettings()
         selection = Selection()
         if arguments.config_path is not None:
@@ -763,11 +725,13 @@ def main(argv: list[str]) -> int:
     # Before the orchestrator exists: it captures the environment its commands
     # inherit, and BUILD_ROOT and the timeouts are read from os.environ.
     try:
-        warnings = load_dotenv(repo_root / ".env", DOTENV_SETTINGS)
+        declared: dict[str, str] = {}
+        warnings = load_dotenv(repo_root / ".env", DOTENV_SETTINGS, declared_values=declared)
     except UsageError as error:
         Logger().error(str(error))
         return 1
     orchestrator = Orchestrator(repo_root, argv)
+    orchestrator.dotenv_values = declared
     for warning in warnings:
         orchestrator.logger.warn(warning)
     _install_signal_handlers()
@@ -811,17 +775,18 @@ def _report_failure(orchestrator: Orchestrator, error: BuildError) -> None:
     """Report a fatal failure as one record, with the log and bug-report pointer under it."""
     context = orchestrator.context
     in_progress = context.package_in_progress if context is not None else ""
-    detail = [str(error), *raise_location(error)]
+    detail = [*failure_details(error), *raise_location(error)]
     # Only once this run writes it: before that the file is the previous run's.
     log_file = orchestrator.logger.log_file
     if log_file is not None and log_file.is_file():
-        detail.append(f"Build log: {log_file}")
+        suffix = " (incomplete)" if orchestrator.logger.log_incomplete else ""
+        detail.append(f"Build log: {log_file}{suffix}")
     detail.append(f"Report a bug: {ISSUE_TRACKER_URL}")
     print(file=sys.stderr)
     if context is not None and in_progress:
-        orchestrator.logger.package_failed(in_progress, context.package_version, detail[0])
-        for line in detail[1:]:
-            orchestrator.logger.hint(line)
+        orchestrator.logger.package_failed(
+            in_progress, context.package_version, detail[0], detail[1:]
+        )
     else:
         orchestrator.logger.error("\n".join(detail))
     if context is not None:

@@ -118,7 +118,12 @@ class GitCloner:
                 repository_url,
                 str(clone_directory),
             ]
-            if self.runner.run_logged(arguments, env_overrides=GIT_ENVIRONMENT) == 0:
+            if (
+                self.runner.run_logged(
+                    arguments, env_overrides=GIT_ENVIRONMENT, download=repository_name
+                )
+                == 0
+            ):
                 break
             self._discard(clone_parent)
             if attempt == 1:
